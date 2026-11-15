@@ -1,0 +1,7 @@
+Debug/
+Release/
+*.o
+*.elf
+*.map
+*.list
+.DS_Store

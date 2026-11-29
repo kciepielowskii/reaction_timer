@@ -192,6 +192,14 @@ Requirements: **STM32CubeIDE**.
 User code lives in `Core/Src/main.c` inside `USER CODE BEGIN / END` blocks,
 so it survives code regeneration in STM32CubeMX (`reaction_timer.ioc`).
 
+## Photos
+
+![Setup](images/setup.jpg)
+
+| Start screen | Result |
+|---|---|
+| ![Start](images/lcd_start.jpg) | ![Result](images/lcd_result.jpg) |
+
 ## Possible extensions
 
 - [x] Button handling with EXTI interrupts (µs-accurate measurement)

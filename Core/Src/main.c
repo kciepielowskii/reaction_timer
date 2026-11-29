@@ -22,7 +22,6 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
-#include <stdio.h>
 #include <stdlib.h>
 /* USER CODE END Includes */
 
@@ -33,7 +32,9 @@ typedef enum { IDLE, WAITING, GO } Stan;
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define DEBOUNCE_MS  20   // czas na uspokojenie drgan stykow
+#define TIMEOUT_US   2000000   // 2 s na reakcje po zapaleniu diody
+#define LICZBA_PROB  5         // ile prob w jednej serii
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -49,7 +50,9 @@ TIM_HandleTypeDef htim2;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
-
+// Zmienne wspoldzielone z przerwaniem -> globalne i volatile
+volatile uint32_t czas_wcisniecia = 0;   // stan TIM2 (w us) w chwili wcisniecia
+volatile int flaga_wcisniecia = 0;       // 1 = przerwanie zlapalo wcisniecie
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -58,7 +61,9 @@ static void MX_GPIO_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_TIM2_Init(void);
 /* USER CODE BEGIN PFP */
-
+static int odbierz_wcisniecie(uint32_t *czas_us);
+static const char *ocena(uint32_t czas_us);
+static void podsumowanie(uint32_t *wyniki, int n);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -67,6 +72,80 @@ int __io_putchar(int ch)
 {
     HAL_UART_Transmit(&huart2, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
     return ch;
+}
+
+// Wspolna obsluga przerwania od przycisku
+static void przycisk_przerwanie(void)
+{
+    if (!flaga_wcisniecia)                   // zapisz tylko PIERWSZE zbocze
+    {
+        czas_wcisniecia = __HAL_TIM_GET_COUNTER(&htim2);
+        flaga_wcisniecia = 1;
+    }
+}
+
+// Wersja 1: gdy w stm32f4xx_it.c jest BSP_PB_IRQHandler(BUTTON_USER)
+void BSP_PB_Callback(Button_TypeDef Button)
+{
+    if (Button == BUTTON_USER)
+        przycisk_przerwanie();
+}
+
+// Wersja 2: gdy w stm32f4xx_it.c jest HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_13)
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+    if (GPIO_Pin == GPIO_PIN_13)
+        przycisk_przerwanie();
+}
+
+// Zwraca 1, jesli bylo prawdziwe wcisniecie (nie drganie stykow).
+// W *czas_us zapisuje stan timera z chwili wcisniecia.
+static int odbierz_wcisniecie(uint32_t *czas_us)
+{
+    if (!flaga_wcisniecia)
+        return 0;
+
+    uint32_t t = czas_wcisniecia;
+    HAL_Delay(DEBOUNCE_MS);                  // poczekaj, az styki sie uspokoja
+    // Przycisk USER na Nucleo (PC13) jest aktywny stanem niskim
+    int wcisniety = (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_RESET);
+    flaga_wcisniecia = 0;                    // gotowe na kolejne wcisniecie
+
+    if (czas_us)
+        *czas_us = t;
+    return wcisniety;                        // 0 = drganie przy puszczaniu -> ignoruj
+}
+
+// Slowna ocena wyniku
+static const char *ocena(uint32_t czas_us)
+{
+    if (czas_us < 180000) return "Blyskawica!";
+    if (czas_us < 250000) return "Bardzo dobrze!";
+    if (czas_us < 350000) return "Niezle.";
+    return "Obudz sie! :)";
+}
+
+// Wypisuje statystyki serii: srednia, najlepszy, najgorszy
+static void podsumowanie(uint32_t *wyniki, int n)
+{
+    uint32_t suma = 0;
+    uint32_t min = wyniki[0];
+    uint32_t max = wyniki[0];
+
+    printf("\r\n===== PODSUMOWANIE SERII =====\r\n");
+    for (int i = 0; i < n; i++)
+    {
+        printf("  Proba %d: %lu.%lu ms\r\n", i + 1, wyniki[i] / 1000, (wyniki[i] % 1000) / 100);
+        suma += wyniki[i];
+        if (wyniki[i] < min) min = wyniki[i];
+        if (wyniki[i] > max) max = wyniki[i];
+    }
+    uint32_t srednia = suma / n;
+
+    printf("  Srednia:   %lu.%lu ms  -> %s\r\n", srednia / 1000, (srednia % 1000) / 100, ocena(srednia));
+    printf("  Najlepszy: %lu.%lu ms\r\n", min / 1000, (min % 1000) / 100);
+    printf("  Najgorszy: %lu.%lu ms\r\n", max / 1000, (max % 1000) / 100);
+    printf("==============================\r\n\r\n");
 }
 /* USER CODE END 0 */
 
@@ -102,14 +181,17 @@ int main(void)
   MX_USART2_UART_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
-  printf("Hello z STM32!\r\n");
-  int poprzedni = 1;
   Stan stan = IDLE;
   uint32_t start_czekania = 0;
   uint32_t losowy_czas = 0;
-  uint32_t rekord_ms = 0;          // 0 = jeszcze brak rekordu
+  uint32_t rekord_us = 0;          // 0 = jeszcze brak rekordu
   int pierwsza_gra = 1;
-  HAL_TIM_Base_Start(&htim2); // uruchom timer
+  uint32_t t_us = 0;
+  uint32_t falstarty = 0;          // licznik falstartow
+  uint32_t wyniki[LICZBA_PROB];    // wyniki biezacej serii (w us)
+  int nr_proby = 0;                // ile prob juz zrobiono w serii
+
+  HAL_TIM_Base_Start(&htim2);      // TIM2 tyka co 1 us
   printf("\r\n=== TESTER REFLEKSU ===\r\n");
   printf("Wcisnij przycisk, aby zaczac\r\n");
   /* USER CODE END 2 */
@@ -127,73 +209,79 @@ int main(void)
 
     /* USER CODE END WHILE */
 
-	    /* USER CODE BEGIN 3 */
-	    int obecny = BSP_PB_GetState(BUTTON_USER);
-	    int wcisniecie = (poprzedni == 1 && obecny == 0);   // 1 tylko w chwili wciśnięcia
-	    poprzedni = obecny;
+    /* USER CODE BEGIN 3 */
+    switch (stan)
+    {
+    case IDLE:
+        if (odbierz_wcisniecie(NULL))
+        {
+            if (pierwsza_gra)
+            {
+                srand(__HAL_TIM_GET_COUNTER(&htim2));
+                pierwsza_gra = 0;
+            }
+            losowy_czas = rand() % 3001 + 1000;   // 1000-4000 ms
+            start_czekania = HAL_GetTick();
+            printf("Przygotuj sie...\r\n");
+            stan = WAITING;
+        }
+        break;
 
-	    switch (stan)
-	    {
-	    case IDLE:
-	        if (wcisniecie)
-	        {
-	            // TODO 1: przy pierwszej grze wywołaj srand() z wartością timera
-	            //         (__HAL_TIM_GET_COUNTER), a potem ustaw pierwsza_gra = 0
-	        	if (pierwsza_gra)
-	        	{
-	        	    srand(__HAL_TIM_GET_COUNTER(&htim2));
-	        	    pierwsza_gra = 0;
-	        	}
-	            // TODO 2: wylosuj losowy_czas z zakresu 1000–4000 ms za pomocą rand()
-	        	losowy_czas = rand() % 3001 + 1000;
+    case WAITING:
+        if (odbierz_wcisniecie(NULL))
+        {
+        	falstarty++;
+        	printf("FALSTART! Za wczesnie. (falstartow: %lu)\r\n", falstarty);
+            printf("Wcisnij przycisk, aby sprobowac ponownie\r\n\r\n");
+            stan = IDLE;
+        }
+        else if (HAL_GetTick() - start_czekania >= losowy_czas)
+        {
+            __HAL_TIM_SET_COUNTER(&htim2, 0);     // najpierw zeruj timer...
+            BSP_LED_On(LED2);                     // ...potem zapal diode
+            stan = GO;
+        }
+        break;
 
-	            start_czekania = HAL_GetTick();
-	            printf("Przygotuj sie...\r\n");
-	            stan = WAITING;
-	        }
-	        break;
+    case GO:
+        if (odbierz_wcisniecie(&t_us))          // t_us zapisany w przerwaniu
+        {
+            BSP_LED_Off(LED2);
+            printf("Twoj czas: %lu.%lu ms  -> %s\r\n",
+                               t_us / 1000, (t_us % 1000) / 100, ocena(t_us));   // NOWE: ocena
 
-	    case WAITING:
-	        if (wcisniecie)
-	        {
-	            // TODO 3: falstart: wypisz komunikat i wróć do IDLE
-	        	printf("FALSTART! Za wczesnie.\r\n");
-	        	            printf("Wcisnij przycisk, aby sprobowac ponownie\r\n");
-	        	            stan = IDLE;
-	        }
-	        else if (HAL_GetTick() - start_czekania >= losowy_czas)
-	        {
-	            // TODO 4: zapal diodę, wyzeruj timer, przejdź do GO
-	        	BSP_LED_On(LED2);
-	        	__HAL_TIM_SET_COUNTER(&htim2, 0);
-	        	stan = GO;
-	        }
-	        break;
+            if (rekord_us == 0 || t_us < rekord_us)
+            {
+                rekord_us = t_us;
+                printf("Nowy rekord!\r\n");
+            }
+            printf("Rekord: %lu.%lu ms\r\n", rekord_us / 1000, (rekord_us % 1000) / 100);
+            printf("Falstarty: %lu\r\n", falstarty);
+            wyniki[nr_proby] = t_us;                 // zapisz wynik do tablicy
+            nr_proby++;
+            printf("Proba %d/%d\r\n", nr_proby, LICZBA_PROB);
 
-	    case GO:
-	        if (wcisniecie)
-	        {
-	            // TODO 5: odczytaj timer i przelicz na ms
-	        	uint32_t wynik_ms = __HAL_TIM_GET_COUNTER(&htim2) / 1000;
-	            // TODO 6: zgaś diodę, wypisz wynik
-	        	BSP_LED_Off(LED2);
-	        	printf("Twoj czas: %lu ms\r\n", wynik_ms);
-	        	 // TODO 7: rekord
-	        	            if (rekord_ms == 0 || wynik_ms < rekord_ms)
-	        	            {
-	        	            	   rekord_ms = wynik_ms;              // zapamiętaj nowy rekord
-	        	            	   printf("Nowy rekord!\r\n");
-	        	            }
-	        	            printf("Rekord: %lu ms\r\n", rekord_ms);
-	        	            printf("Wcisnij przycisk, aby zagrac ponownie\r\n\r\n");
-	        	            stan = IDLE;
-	        }
-	        break;
-	    }
-
-	    HAL_Delay(10);
-	  }
-	  /* USER CODE END 3 */
+            if (nr_proby == LICZBA_PROB)             // seria zakonczona
+            {
+                podsumowanie(wyniki, LICZBA_PROB);
+                nr_proby = 0;                        // nowa seria
+            }
+            printf("Wcisnij przycisk, aby zagrac ponownie\r\n\r\n");
+            stan = IDLE;
+        }
+        else if (__HAL_TIM_GET_COUNTER(&htim2) >= TIMEOUT_US)       // NOWE: timeout
+        {
+            BSP_LED_Off(LED2);
+            printf("Za wolno! Minely 2 sekundy.\r\n");
+            printf("Wcisnij przycisk, aby zagrac ponownie\r\n\r\n");
+            stan = IDLE;
+        }
+        break;
+    }
+    /* Opoznienie nie psuje juz pomiaru - czas lapie przerwanie */
+    HAL_Delay(1);
+  }
+  /* USER CODE END 3 */
 }
 
 /**
